@@ -4,6 +4,7 @@
 mod consts;
 mod debug;
 pub mod interface;
+pub mod iso_dep;
 mod mifare;
 mod pcd;
 mod picc;
@@ -13,6 +14,7 @@ mod types;
 mod tests;
 
 pub use interface::{DEFAULT_I2C_ADDRESS, I2cInterface, Interface, SpiInterface};
+pub use iso_dep::{Ats, IsoDep};
 pub use mifare::access_bits;
 pub use types::{AntennaGain, CardType, Error, Key, KeyType, Uid, Version};
 
@@ -61,6 +63,17 @@ impl<I: Interface> Mfrc522<I> {
     #[cfg(feature = "embassy-time")]
     async fn sleep_ms(&self, ms: u64) {
         embassy_time::Timer::after_millis(ms).await;
+    }
+
+    #[cfg(not(feature = "embassy-time"))]
+    async fn sleep_us(&self, us: u64) {
+        let start = (self.now_us)();
+        while self.elapsed_us(start) < us {}
+    }
+
+    #[cfg(feature = "embassy-time")]
+    async fn sleep_us(&self, us: u64) {
+        embassy_time::Timer::after_micros(us).await;
     }
 
     /// Microseconds since `start` (wrapping, so a clock wrap can't panic).

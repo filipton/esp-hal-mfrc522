@@ -36,6 +36,32 @@ async fn read_cards(interface: impl Interface, now_us: fn() -> u64) -> Result<()
 }
 ```
 
+### ISO-DEP (ISO 14443-4)
+Phones (host card emulation), DESFire and other smart cards take APDUs once RATS has activated
+ISO-DEP. Chaining, waiting time extensions and one retry are handled; the timeout covers the whole
+exchange.
+
+```rust,no_run
+use core::time::Duration;
+use esp_hal_mfrc522::{Error, Interface, Mfrc522};
+
+async fn select_aid(rfid: &mut Mfrc522<impl Interface>) -> Result<(), Error> {
+    let uid = rfid.select().await?;
+    if uid.supports_iso_dep() {
+        let mut card = rfid.iso_dep().await?; // RATS
+        log::info!("ATS: {:02X?}, FWT {:?}", card.ats().as_bytes(), card.ats().fwt());
+
+        let select = [0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00];
+        let mut response = [0; 256];
+        let len = card.exchange(&select, &mut response, Duration::from_millis(500)).await?;
+        log::info!("answer: {:02X?}", &response[..len]); // ends with the status word, e.g. 90 00
+
+        card.deselect().await?; // the card is now halted
+    }
+    Ok(())
+}
+```
+
 Full firmware example (esp32s3 / esp32c3): [`examples/`](examples/).
 Upgrading from 0.3: see [MIGRATING.md](MIGRATING.md).
 

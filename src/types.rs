@@ -22,6 +22,13 @@ impl Uid {
         self.sak
     }
 
+    /// Whether the SAK says the card speaks ISO/IEC 14443-4 (bit `0x20`), which
+    /// [`Mfrc522::iso_dep`](crate::Mfrc522::iso_dep) needs. Unlike [`Self::card_type`] it is also
+    /// true for cards with a second interface, e.g. SAK `0x28` (MIFARE Classic as well).
+    pub fn supports_iso_dep(&self) -> bool {
+        self.sak & 0x20 != 0
+    }
+
     /// Card type derived from the SAK byte.
     pub fn card_type(&self) -> CardType {
         CardType::from_sak(self.sak)
@@ -169,6 +176,10 @@ pub enum Error {
     Nack,
     /// Unexpected state inside the anticollision algorithm.
     Internal,
+    /// The card broke ISO/IEC 14443-4: a malformed ATS, or blocks that make no sense.
+    Protocol,
+    /// An ISO-DEP exchange took longer than the timeout it was given.
+    DeadlineExceeded,
     /// SPI bus error.
     Spi(embedded_hal_async::spi::ErrorKind),
     /// I2C bus error.
@@ -186,6 +197,8 @@ impl fmt::Display for Error {
             Self::Crc => f.write_str("CRC mismatch"),
             Self::Nack => f.write_str("card answered NAK"),
             Self::Internal => f.write_str("internal error"),
+            Self::Protocol => f.write_str("ISO 14443-4 protocol error"),
+            Self::DeadlineExceeded => f.write_str("deadline exceeded"),
             Self::Spi(kind) => write!(f, "SPI error: {kind:?}"),
             Self::I2c(kind) => write!(f, "I2C error: {kind:?}"),
         }

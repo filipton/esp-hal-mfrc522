@@ -4,13 +4,31 @@ use crate::{
     AntennaGain, Error, Interface, Key, KeyType, Mfrc522, Uid, Version,
     consts::{PCDCommand, PCDRegister, PICCCommand},
 };
+use core::time::Duration;
+
+/// Timeout of the chip's timer as [`Mfrc522::init`] programs it (for every command but
+/// [`Mfrc522::transceive_crc`] and ISO-DEP exchanges, which program their own and put this back).
+pub(crate) const DEFAULT_TIMEOUT_US: u32 = 25_000;
+/// How long the polling loop waits for a command, on top of the chip's timer (the timer stops at
+/// the first received bits, the frame and the bus take longer).
+pub(crate) const POLL_MARGIN_US: u64 = 11_000;
+/// The FIFO: every frame, with its CRC_A, goes through it.
+pub(crate) const FIFO_SIZE: usize = 64;
+
+/// The timer registers, in the order [`timer_values`] fills them.
+const TIMER_REGS: [u8; 4] = [
+    PCDRegister::TModeReg,
+    PCDRegister::TPrescalerReg,
+    PCDRegister::TReloadRegH,
+    PCDRegister::TReloadRegL,
+];
 
 /// Register values written by [`Mfrc522::init`] (checked by [`Mfrc522::is_initialized`]).
 const INIT_REGS: [(u8, u8); 9] = [
     (PCDRegister::TxModeReg, 0x00),
     (PCDRegister::RxModeReg, 0x00),
     (PCDRegister::ModWidthReg, 0x26),
-    // timer: 25 ms timeout (TPrescaler 0xA9 -> 40 kHz, reload 1000)
+    // timer: 25 ms timeout (TPrescaler 0xA9 -> 40 kHz, reload 1000), see `timer_values`
     (PCDRegister::TModeReg, 0x80),
     (PCDRegister::TPrescalerReg, 0xA9),
     (PCDRegister::TReloadRegH, 0x03),
@@ -136,8 +154,17 @@ impl<I: Interface> Mfrc522<I> {
         send[8..12].copy_from_slice(uid_tail);
 
         // wait for IdleIRq
-        self.communicate(PCDCommand::MFAuthent, 0x10, &send, 0, None, 0, false)
-            .await?;
+        self.communicate(
+            PCDCommand::MFAuthent,
+            0x10,
+            &send,
+            0,
+            None,
+            0,
+            false,
+            DEFAULT_POLL_US,
+        )
+        .await?;
         Ok(())
     }
 
@@ -207,12 +234,90 @@ impl<I: Interface> Mfrc522<I> {
             back,
             rx_align,
             check_crc,
+            DEFAULT_POLL_US,
         )
         .await
     }
 
+    /// Sends `frame` with its CRC_A and returns the answer, without its CRC_A (checked), in
+    /// `back`. The chip's timer is programmed to wait `timeout` for the first bits of the answer
+    /// and is put back to its 25 ms afterwards.
+    ///
+    /// The frame with its CRC_A must fit the 64-byte FIFO, and so must the answer; `back` needs
+    /// room for the answer without its CRC_A. For raw ISO 14443-3A commands; ISO-DEP cards use
+    /// [`Self::iso_dep`].
+    pub async fn transceive_crc(
+        &mut self,
+        frame: &[u8],
+        back: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, Error> {
+        let timeout_us = u32::try_from(timeout.as_micros()).unwrap_or(u32::MAX);
+        self.set_timer(timeout_us).await?;
+        let res = self
+            .transceive_frame(frame, back, u64::from(timeout_us) + POLL_MARGIN_US)
+            .await;
+        let restored = self.set_timer(DEFAULT_TIMEOUT_US).await;
+        let len = res?;
+        restored?;
+        Ok(len)
+    }
+
+    /// [`Self::transceive_crc`] with the timer as it is, polling for at most `poll_us`. The CRC_A
+    /// is computed here rather than by the chip's coprocessor: that would cost the frame's
+    /// bus transfer again, twice per block.
+    pub(crate) async fn transceive_frame(
+        &mut self,
+        frame: &[u8],
+        back: &mut [u8],
+        poll_us: u64,
+    ) -> Result<usize, Error> {
+        let mut send = [0; FIFO_SIZE];
+        let n = frame.len();
+        if n + 2 > FIFO_SIZE {
+            return Err(Error::InvalidArgument);
+        }
+        send[..n].copy_from_slice(frame);
+        send[n..n + 2].copy_from_slice(&crc_a(frame));
+
+        // RxCRCEn is off (`init`), so the answer's CRC_A lands in the FIFO with it
+        let mut fifo = [0; FIFO_SIZE];
+        let (len, valid_bits) = self
+            .communicate(
+                PCDCommand::Transceive,
+                0x30,
+                &send[..n + 2],
+                0,
+                Some(&mut fifo),
+                0,
+                false,
+                poll_us,
+            )
+            .await?;
+        if len < 3 || valid_bits != 0 {
+            return Err(Error::Crc);
+        }
+        let (data, crc) = fifo[..len].split_at(len - 2);
+        if crc_a(data) != *crc {
+            return Err(Error::Crc);
+        }
+        back.get_mut(..data.len())
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    /// Programs the chip's timer to give up `timeout_us` after the end of a transmission.
+    pub(crate) async fn set_timer(&mut self, timeout_us: u32) -> Result<(), Error> {
+        for (reg, val) in TIMER_REGS.into_iter().zip(timer_values(timeout_us)) {
+            self.write_reg(reg, val).await?;
+        }
+        Ok(())
+    }
+
     /// Runs `cmd` with `send` in the FIFO. Received bytes go to `back` (its length is the
-    /// capacity). Returns `(received bytes, valid bits in the last byte)`.
+    /// capacity). Returns `(received bytes, valid bits in the last byte)`. Gives up after the
+    /// chip's timer fires or after `poll_us`.
     #[allow(clippy::too_many_arguments)]
     async fn communicate(
         &mut self,
@@ -223,9 +328,10 @@ impl<I: Interface> Mfrc522<I> {
         mut back: Option<&mut [u8]>,
         rx_align: u8,
         check_crc: bool,
+        poll_us: u64,
     ) -> Result<(usize, u8), Error> {
         // FIFO is 64 bytes, bit counts are 0..=7
-        if send.len() > 64 || rx_align > 7 || tx_last_bits > 7 {
+        if send.len() > FIFO_SIZE || rx_align > 7 || tx_last_bits > 7 {
             return Err(Error::InvalidArgument);
         }
 
@@ -247,8 +353,8 @@ impl<I: Interface> Mfrc522<I> {
             if irq & wait_irq != 0 {
                 break;
             }
-            // TimerIRq or 36 ms software deadline (the PCD timer is set to 25 ms in init)
-            if irq & 0x01 != 0 || self.elapsed_us(start) >= 36_000 {
+            // TimerIRq or the software deadline
+            if irq & 0x01 != 0 || self.elapsed_us(start) >= poll_us {
                 return Err(Error::Timeout);
             }
         }
@@ -321,4 +427,31 @@ impl<I: Interface> Mfrc522<I> {
         }
         Err(Error::Timeout)
     }
+}
+
+/// Polling deadline with the timer `init` programs (36 ms).
+pub(crate) const DEFAULT_POLL_US: u64 = DEFAULT_TIMEOUT_US as u64 + POLL_MARGIN_US;
+
+/// `TModeReg`, `TPrescalerReg`, `TReloadRegH`, `TReloadRegL` for a timer that fires at least
+/// `timeout_us` after the end of a transmission (`TAuto`): 13.56 MHz / (2 × prescaler + 1) ticks,
+/// 25 µs (prescaler 0xA9, as `init`) up to 1.6 s, else 604 µs (0xFFF) up to 39 s.
+pub(crate) fn timer_values(timeout_us: u32) -> [u8; 4] {
+    let ticks =
+        |prescaler: u64| (u64::from(timeout_us) * 1_356).div_ceil((2 * prescaler + 1) * 100);
+    let prescaler = if ticks(0xA9) <= 0xFFFF { 0xA9 } else { 0xFFF };
+    let reload = ticks(prescaler).clamp(1, 0xFFFF) as u16;
+    let [hi, lo] = reload.to_be_bytes();
+    [0x80 | (prescaler >> 8) as u8, prescaler as u8, hi, lo]
+}
+
+/// CRC_A of ISO/IEC 14443-3 (initial value 0x6363), low byte first.
+pub(crate) fn crc_a(data: &[u8]) -> [u8; 2] {
+    let mut crc: u16 = 0x6363;
+    for &byte in data {
+        let mut b = byte ^ crc as u8;
+        b ^= b << 4;
+        let b = u16::from(b);
+        crc = (crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4);
+    }
+    crc.to_le_bytes()
 }

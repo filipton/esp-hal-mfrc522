@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 (unreleased)
+
+- ISO 14443-4 (ISO-DEP) reader: `Mfrc522::iso_dep` sends RATS (CID 0, 64-byte frames) and returns an `IsoDep` session with the parsed `Ats`; `IsoDep::exchange(command, response, timeout)` sends an APDU in I-blocks (block numbers, chaining both ways, S(WTX), one R(NAK) retry, an overall deadline); `IsoDep::deselect`.
+- `Mfrc522::transceive_crc(frame, back, timeout)`: a raw frame with CRC_A, with its own timeout.
+- `Uid::supports_iso_dep` (SAK bit `0x20`, also for SAK `0x28`).
+- `Error::Protocol` and `Error::DeadlineExceeded`.
+
 ## 0.4.0
 
 Breaking: new typed API, see [MIGRATING.md](MIGRATING.md).
