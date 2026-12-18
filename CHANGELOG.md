@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.1
 
 - ISO 14443-4 (ISO-DEP) reader: `Mfrc522::iso_dep` sends RATS (CID 0, 64-byte frames) and returns an `IsoDep` session with the parsed `Ats`; `IsoDep::exchange(command, response, timeout)` sends an APDU in I-blocks (block numbers, chaining both ways, S(WTX), one R(NAK) retry, an overall deadline); `IsoDep::deselect`.
 - `Mfrc522::transceive_crc(frame, back, timeout)`: a raw frame with CRC_A, with its own timeout.
